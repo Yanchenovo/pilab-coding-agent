@@ -1,0 +1,35 @@
+# Python / packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+.uv-cache/
+
+# Tooling caches
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# Runtime state & generated outputs
+.pilab/
+output/
+
+# Secrets & local credentials
+.env
+.env.*
+*.key
+api_key.txt
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

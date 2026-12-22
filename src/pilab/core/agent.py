@@ -20,6 +20,7 @@ from pilab.core.context import SAFETY_MARGIN, compact_history, count_tokens
 from pilab.core.harness import save_delivery_record, snapshot_workspace
 from pilab.core.mcp_client import MCPManager
 from pilab.core.memory import build_system_prompt
+from pilab.core.safety import SandboxPolicy
 from pilab.core.session import (
     append_checkpoint_to_session,
     append_message_to_session,
@@ -36,6 +37,8 @@ from pilab.core.tools import (
     dispatch_tool_call,
     read_only_tools,
 )
+from pilab.core.tracing import TraceRecorder
+from pilab.core.worktree import WorktreeManager
 
 
 class Agent:
@@ -65,6 +68,9 @@ class Agent:
         mcp_url: str | None = None,
         allow_subagents: bool = True,
         read_only: bool = False,
+        trace_path: Path | str | None = None,
+        sandbox_mode: str = "workspace-write",
+        use_worktree: bool = False,
     ) -> None:
         self.backend = backend
         self.base_system_prompt = system_prompt
@@ -82,6 +88,11 @@ class Agent:
         self.hard_budget = max(self.context_limit - self.output_reserve - SAFETY_MARGIN, 1000)
         self.default_mode = "read_only" if read_only else "execute"
         self.mode: str = self.default_mode
+        self.sandbox = SandboxPolicy(mode=sandbox_mode)
+        self.trace_path = Path(trace_path).resolve() if trace_path is not None else None
+        self.trace = TraceRecorder(self.trace_path)
+        self.worktree_manager = WorktreeManager(self.workspace)
+        self.use_worktree = use_worktree
         self.telemetry: list[dict[str, object]] = []
 
         reserved = LOCAL_TOOL_NAMES | SUBAGENT_TOOL_NAMES
@@ -96,6 +107,9 @@ class Agent:
                 get_parent_mode=lambda: self.mode,
                 get_permitted_tools=lambda: self._non_subagent_tool_map(self.mode),
                 execute_non_subagent_tool=self._dispatch_non_subagent_tool,
+                trace=self.trace,
+                worktree_manager=self.worktree_manager,
+                default_isolate=self.use_worktree,
             )
             if allow_subagents
             else None
@@ -208,7 +222,13 @@ class Agent:
             return {"error": f"Tool '{call.name}' is not permitted for this agent."}, True
         if self.mcp is not None and self.mcp.handles_tool(call.name):
             return self.mcp.dispatch(call)
-        return dispatch_tool_call(call, self.workspace, mode=mode, allowed_names=allowed_names)
+        return dispatch_tool_call(
+            call,
+            self.workspace,
+            mode=mode,
+            allowed_names=allowed_names,
+            sandbox_mode=self.sandbox.mode,
+        )
 
     def _dispatch_tool(self, call: ToolCall) -> tuple[dict[str, object], bool]:
         if self.tools_override is not None:
@@ -462,6 +482,8 @@ class Agent:
                     )
 
             model_calls += 1
+            call_num = self.trace.next_call_number()
+            self.trace.emit("model_start", task_id="parent", call_number=call_num, turn=model_calls)
             req_start = perf_counter()
             try:
                 assistant: AssistantMessage = self.backend.complete(
@@ -470,6 +492,13 @@ class Agent:
                     current_system,
                 )
             except Exception as error:
+                self.trace.emit(
+                    "model_end",
+                    task_id="parent",
+                    call_number=call_num,
+                    total_tokens=None,
+                    error=f"{type(error).__name__}: {error}",
+                )
                 self._record_metric(
                     {
                         "event": "model_request",
@@ -490,6 +519,13 @@ class Agent:
                 )
 
             completion_tokens_est = count_tokens([assistant], [], "")
+            self.trace.emit(
+                "model_end",
+                task_id="parent",
+                call_number=call_num,
+                total_tokens=token_count + completion_tokens_est,
+                tool_call_count=len(assistant.tool_calls),
+            )
             self._record_metric(
                 {
                     "event": "model_request",
@@ -506,6 +542,16 @@ class Agent:
             last_assistant_content = assistant.content
 
             if not assistant.tool_calls:
+                checks_summary = [
+                    {"name": str(c.get("command", "bash"))[:40], "passed": c.get("exit_code") == 0}
+                    for c in recorded_checks
+                ]
+                self.trace.emit(
+                    "decision",
+                    task_id="parent",
+                    accepted=all(c["passed"] for c in checks_summary) if checks_summary else True,
+                    checks=checks_summary,
+                )
                 return (
                     RunResult(
                         answer=assistant.content,
@@ -540,9 +586,17 @@ class Agent:
                     )
 
                 self._safe_display_tool_call(call)
+                self.trace.emit("tool_call", task_id="parent", name=call.name, arguments=call.arguments)
                 tool_start = perf_counter()
                 result_data, is_error = self._dispatch_tool(call)
                 tool_elapsed_ms = round((perf_counter() - tool_start) * 1000, 2)
+                self.trace.emit(
+                    "tool_result",
+                    task_id="parent",
+                    name=call.name,
+                    is_error=is_error,
+                    output=json.dumps(result_data, ensure_ascii=False)[:300],
+                )
 
                 self._record_metric(
                     {
@@ -601,8 +655,10 @@ class Agent:
         self.messages = []
 
     def close(self) -> None:
-        """Close active background subagents and MCP connections."""
+        """Close active background subagents, MCP connections, and isolated worktrees."""
         if self.subagents is not None:
             self.subagents.close()
         if self.mcp is not None:
             self.mcp.close()
+        if self.worktree_manager is not None:
+            self.worktree_manager.cleanup_all()

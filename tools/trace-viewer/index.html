@@ -1,0 +1,273 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PiLab Harness Trace Viewer</title>
+  <style>
+    :root {
+      --ink: #173b3d;
+      --muted: #5c6f70;
+      --line: #d6e1df;
+      --bg: #f5f9f8;
+      --card: #ffffff;
+      --accent: #0b6b62;
+      --danger: #b3261e;
+      --danger-bg: #fff1f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      color: var(--ink);
+      background: var(--bg);
+      font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    header { margin-bottom: 18px; }
+    h1 { margin: 0 0 4px; font-size: 24px; }
+    h2 { margin: 0 0 10px; font-size: 15px; }
+    p { margin: 0 0 12px; color: var(--muted); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 14px;
+      box-shadow: 0 1px 2px rgba(23, 59, 61, 0.04);
+    }
+    .summary { display: flex; gap: 22px; flex-wrap: wrap; }
+    .summary div { min-width: 140px; }
+    .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+    .value { font-size: 18px; font-weight: 650; margin-top: 2px; }
+    .value.bad { color: var(--danger); }
+    .value.ok { color: var(--accent); }
+    .lane { margin-bottom: 12px; }
+    .event {
+      display: grid;
+      grid-template-columns: 72px 150px 1fr;
+      gap: 10px;
+      padding: 5px 8px;
+      border-left: 3px solid var(--line);
+      font-size: 13px;
+    }
+    .event.stop { border-left-color: var(--danger); background: var(--danger-bg); }
+    .event .time { color: var(--muted); font-variant-numeric: tabular-nums; }
+    .event .kind { font-weight: 650; }
+    .event .detail { color: #3d4f50; overflow-wrap: anywhere; }
+    .heat-row {
+      display: grid;
+      grid-template-columns: 110px repeat(20, 1fr);
+      gap: 2px;
+      margin: 4px 0;
+      align-items: center;
+    }
+    .heat-cell { height: 18px; border-radius: 2px; background: #edf2f0; }
+    .heat-cell.stop { outline: 2px solid var(--danger); outline-offset: 1px; }
+    .trail-label { font-size: 12px; font-weight: 600; }
+    .hint { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
+    #status { color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>PiLab Harness Trace Viewer</h1>
+    <p>Load any local <code>.jsonl</code> trace produced by <code>pilab --trace</code> or Lab 11. Runs fully offline.</p>
+    <p><input id="file" type="file" accept=".jsonl,text/plain"></p>
+    <p id="status">No trace loaded.</p>
+  </header>
+  <section id="summary" class="card summary"></section>
+  <section id="heatmap" class="card"><h2>Activity heatmap</h2><div id="heatmap-body"></div></section>
+  <section id="trajectory" class="card"><h2>Trajectory</h2><div id="trajectory-body"></div></section>
+  <section id="lanes"></section>
+
+  <script>
+    const fileInput = document.querySelector("#file");
+    const statusEl = document.querySelector("#status");
+    const summaryEl = document.querySelector("#summary");
+    const lanesEl = document.querySelector("#lanes");
+
+    const esc = (value) => String(value ?? "").replace(/[&<>"']/g, c => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    }[c]));
+
+    function attributionFor(kind) {
+      return kind === "decomposition" || kind === "verification" ? kind : "execution";
+    }
+
+    function firstStop(events, accepted) {
+      if (accepted === true) return null;
+      const worker = events.find(e => e.event === "worker_end" && e.status !== "completed");
+      if (worker) return {
+        label: `worker:${worker.task_id}:${worker.status}`,
+        event: worker,
+        attribution: attributionFor("execution"),
+      };
+      const merged = events.some(e => e.event === "merge_completed");
+      const merge = events.find(e => e.event === "merge_blocked" ||
+        (e.event === "stale_result_rejected" && !merged));
+      if (merge) return {
+        label: "merge",
+        event: merge,
+        attribution: attributionFor("decomposition"),
+      };
+      const decision = [...events].reverse().find(e => e.event === "decision");
+      const failed = (decision?.checks || []).filter(c => !c.passed).map(c => c.name);
+      if (failed.length) return {
+        label: `checks:${failed.join(",")}`,
+        event: decision,
+        attribution: attributionFor("verification"),
+      };
+      return null;
+    }
+
+    function summarize(events) {
+      const starts = events.filter(e => e.event === "model_start");
+      const ends = events.filter(e => e.event === "model_end");
+      const endByCall = new Map(ends.map(e => [e.call_number, e.total_tokens]));
+      const complete = starts.every(e => endByCall.has(e.call_number) && endByCall.get(e.call_number) !== null && endByCall.get(e.call_number) !== undefined);
+      const decisions = events.filter(e => e.event === "decision");
+      const accepted = decisions.length ? decisions[decisions.length - 1].accepted : null;
+      return {
+        calls: new Set(starts.map(e => e.call_number)).size,
+        tokens: complete ? [...new Set(starts.map(e => e.call_number))].reduce((s, k) => s + Number(endByCall.get(k) || 0), 0) : null,
+        accepted,
+        stop: firstStop(events, accepted),
+      };
+    }
+
+    function renderHeatmap(events, summary, lanes) {
+      const container = document.querySelector("#heatmap-body");
+      if (!events.length) { container.innerHTML = '<p class="hint">No events.</p>'; return; }
+      const limit = Math.max(1, (events.at(-1).time_s - events[0].time_s) * 0.05);
+      const bins = 20;
+      const ev = [...events].sort((a, b) => a.time_s - b.time_s);
+      const POINT = new Set(["tool_call", "tool_result", "message", "worker_start", "worker_end"]);
+      const open = {}, iv = [];
+      ev.forEach(e => {
+        const key = `${e.task_id}#${e.call_number}`;
+        if (e.event === "model_start") open[key] = e.time_s;
+        else if (e.event === "model_end" && open[key] !== undefined) {
+          iv.push({ task: e.task_id, a: open[key], b: e.time_s });
+          delete open[key];
+        }
+      });
+      const pts = [...new Set(ev.map(e => e.time_s).concat(iv.flatMap(x => [x.a, x.b])))].sort((a, b) => a - b);
+      const comp = new Map();
+      let t = 0, last = pts[0];
+      comp.set(pts[0], 0);
+      pts.forEach(p => {
+        const dt = p - last;
+        t += iv.some(x => last >= x.a && last < x.b) ? dt : Math.min(dt, limit);
+        last = p;
+        comp.set(p, t);
+      });
+      const bw = Math.max(1e-6, t) / bins;
+      const bin = time => Math.min(bins - 1, Math.floor((comp.get(time) || 0) / bw));
+      const rawAt = x => { let i = 0; while (i < pts.length - 1 && comp.get(pts[i]) < x) i++; return pts[i]; };
+      const stop = summary.stop && summary.stop.event;
+      let html = '<p class="hint">Active time (idle gaps compressed)</p>';
+      lanes.forEach(lane => {
+        const v = Array(bins).fill(0);
+        ev.forEach(e => { if (e.task_id === lane && POINT.has(e.event)) v[bin(e.time_s)]++; });
+        iv.forEach(x => { if (x.task === lane) for (let b = bin(x.a); b <= bin(x.b) && b < bins; b++) v[b]++; });
+        const max = Math.max(1, ...v);
+        html += `<div class="heat-row"><span class="trail-label">${esc(lane)}</span>` +
+          v.map((c, i) => {
+            const isStop = !!stop && stop.task_id === lane && i === bin(stop.time_s);
+            const tip = `${lane} bin ${i + 1}/${bins} | ${rawAt(i * bw).toFixed(2)}s-${rawAt((i + 1) * bw).toFixed(2)}s | ${c} active`;
+            return `<div class="heat-cell${isStop ? " stop" : ""}" title="${esc(tip)}" style="background:rgba(11,107,98,${(0.08 + 0.82 * c / max).toFixed(2)})"></div>`;
+          }).join("") + "</div>";
+      });
+      container.innerHTML = html;
+    }
+
+    const TRAIL = {
+      model_start: ["M", "#0b6b62"], model_end: ["m", "#0b6b62"],
+      tool_call: ["T", "#1d4ed8"], tool_result: ["t", "#6b9ed4"],
+      message: ["\u2709", "#7a5af5"],
+      worker_start: ["\u25b6", "#173b3d"], worker_end: ["\u25a0", "#173b3d"],
+      decision: ["\u25c6", "#173b3d"],
+      merge_completed: ["\u21c4", "#0b6b62"], merge_blocked: ["\u21c4", "#b3261e"],
+      stale_result_rejected: ["\u21c4", "#b3261e"],
+    };
+
+    function renderTrajectory(events, summary, lanes) {
+      const stop = summary.stop && summary.stop.event;
+      const body = lanes.map(lane => {
+        const evs = events.filter(e => e.task_id === lane);
+        const glyphs = evs.map(e => {
+          const g = TRAIL[e.event] || ["\u00b7", "#667"];
+          const bad = (e.event === "worker_end" && e.status !== "completed") ||
+            (e.event === "decision" && e.accepted === false) ||
+            (e.event === "tool_result" && e.is_error === true);
+          const ch = e === stop ? "\u2715" : g[0];
+          return `<span title="${esc(e.event)}${e.status ? ": " + esc(e.status) : ""} @ ${Number(e.time_s).toFixed(2)}s" style="color:${bad || e === stop ? "#b3261e" : g[1]};font-weight:700">${ch}</span>`;
+        }).join("");
+        return `<div style="display:flex;gap:8px;align-items:baseline;margin:3px 0">` +
+          `<b style="min-width:110px;font-size:12px">${esc(lane)}</b>` +
+          `<span style="letter-spacing:2px;font-size:13px;overflow-wrap:anywhere">${glyphs || "\u00b7"}</span>` +
+          `<span class="hint">${evs.length} events</span></div>`;
+      }).join("");
+      document.querySelector("#trajectory-body").innerHTML =
+        `<p class="hint">M/m model · T/t tool · \u2709 message · \u25b6/\u25a0 worker · \u25c6 decision · \u21c4 merge · \u2715 first stop</p>` +
+        (body || '<p class="hint">No trace loaded.</p>');
+    }
+
+    function render(summary, events) {
+      const accClass = summary.accepted === true ? "ok" : (summary.accepted === false ? "bad" : "");
+      summaryEl.innerHTML = `
+        <div><div class="label">Model calls</div><div class="value">${summary.calls}</div></div>
+        <div><div class="label">Tokens</div><div class="value">${summary.tokens === null ? "unknown" : summary.tokens}</div></div>
+        <div><div class="label">Accepted</div><div class="value ${accClass}">${summary.accepted === null ? "not decided" : summary.accepted}</div></div>
+        <div><div class="label">First stop</div><div class="value ${summary.stop ? "bad" : ""}">${summary.stop ? esc(summary.stop.label) : "none"}</div></div>
+        <div><div class="label">Attribution</div><div class="value">${summary.stop ? esc(summary.stop.attribution) : "none"}</div></div>
+      `;
+      const stop = summary.stop?.event;
+      const lanes = [...new Set(events.map(e => e.task_id))];
+      renderHeatmap(events, summary, lanes);
+      renderTrajectory(events, summary, lanes);
+      lanesEl.innerHTML = lanes.map(taskId => {
+        const rows = events.filter(e => e.task_id === taskId);
+        return `<section class="lane card"><h2>${esc(taskId)}</h2>` +
+          rows.map(e => {
+            let detail = "";
+            if (e.event === "message") detail = `${e.role || ""}: ${e.content || ""}`;
+            else if (e.event === "tool_call") detail = `${e.name}(${typeof e.arguments === "string" ? e.arguments : JSON.stringify(e.arguments ?? {})})`;
+            else if (e.event === "tool_result") detail = `${e.name}${e.is_error ? " [ERROR]" : ""} -> ${e.output ?? ""}`;
+            else if (e.event === "decision") {
+              detail = `accepted=${e.accepted}` + (e.checks ? `; checks=${e.checks.map(c => `${c.name}:${c.passed ? "PASS" : "FAIL"}`).join(", ")}` : "");
+            } else {
+              detail = [e.status, e.reason, e.call_number !== undefined ? `call#${e.call_number}` : undefined, e.total_tokens !== undefined ? `tok=${e.total_tokens}` : undefined].filter(v => v !== undefined).join(" ");
+            }
+            return `<div class="event ${e === stop ? "stop" : ""}">
+              <span class="time">${Number(e.time_s).toFixed(2)}s</span>
+              <span class="kind">${esc(e.event)}</span>
+              <span class="detail">${esc(detail)}</span>
+            </div>`;
+          }).join("") + `</section>`;
+      }).join("");
+    }
+
+    function loadEvents(events, label) {
+      events.sort((a, b) => (a.time_s || 0) - (b.time_s || 0));
+      render(summarize(events), events);
+      statusEl.textContent = `Loaded ${events.length} events from ${label}.`;
+    }
+
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files[0];
+      if (!file) return;
+      try {
+        const events = (await file.text()).split(/\r?\n/).filter(Boolean).map(JSON.parse);
+        loadEvents(events, file.name);
+      } catch (error) {
+        statusEl.textContent = `Could not read ${file.name}: ${error.message}`;
+      }
+    });
+
+    if (Array.isArray(window.__EMBEDDED_TRACE__)) {
+      loadEvents(window.__EMBEDDED_TRACE__, window.__EMBEDDED_TRACE_NAME__ || "embedded trace");
+    }
+  </script>
+</body>
+</html>

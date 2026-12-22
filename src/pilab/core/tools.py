@@ -61,17 +61,37 @@ class BashArguments(BaseModel):
     command: str = Field(min_length=1, description="Non-interactive shell command to execute.")
 
 
+class OutlineArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str = Field(min_length=1, description="File path relative to the workspace.")
+
+
+class FindSymbolArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    name: str = Field(min_length=1, description="Symbol name or substring to locate.")
+    kind: str | None = Field(default=None, description="Optional filter: class, function, method, etc.")
+    exact: bool = Field(default=False, description="Match the full symbol name exactly.")
+
+
+class SecurityScanArguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str | None = Field(default=None, description="Optional workspace-relative file or directory path.")
+
+
 ARGUMENT_MODELS: dict[str, type[BaseModel]] = {
     "find_files": FindFilesArguments,
     "search_code": SearchCodeArguments,
     "read": ReadArguments,
+    "outline": OutlineArguments,
+    "find_symbol": FindSymbolArguments,
+    "security_scan": SecurityScanArguments,
     "edit": EditArguments,
     "write": WriteArguments,
     "bash": BashArguments,
 }
 
-READ_ONLY_TOOL_NAMES = {"find_files", "search_code", "read"}
-LOCAL_TOOL_NAMES = {"find_files", "search_code", "read", "edit", "write", "bash"}
+READ_ONLY_TOOL_NAMES = {"find_files", "search_code", "read", "outline", "find_symbol", "security_scan"}
+LOCAL_TOOL_NAMES = READ_ONLY_TOOL_NAMES | {"edit", "write", "bash"}
 
 
 def find_files_tool() -> dict[str, object]:
@@ -163,12 +183,54 @@ def bash_tool() -> dict[str, object]:
     }
 
 
+def outline_tool() -> dict[str, object]:
+    """Define the outline tool."""
+    return {
+        "type": "function",
+        "function": {
+            "name": "outline",
+            "description": (
+                "Extract classes, functions, and methods from a file using tree-sitter (when installed), "
+                "Python AST, or regex fallback."
+            ),
+            "parameters": OutlineArguments.model_json_schema(),
+        },
+    }
+
+
+def find_symbol_tool() -> dict[str, object]:
+    """Define the find_symbol tool."""
+    return {
+        "type": "function",
+        "function": {
+            "name": "find_symbol",
+            "description": "Search workspace symbol definitions (classes, functions, methods, types).",
+            "parameters": FindSymbolArguments.model_json_schema(),
+        },
+    }
+
+
+def security_scan_tool() -> dict[str, object]:
+    """Define the security_scan tool."""
+    return {
+        "type": "function",
+        "function": {
+            "name": "security_scan",
+            "description": "Scan a file or workspace for hardcoded secrets and risky code patterns.",
+            "parameters": SecurityScanArguments.model_json_schema(),
+        },
+    }
+
+
 def build_tools() -> list[dict[str, object]]:
     """Return all local tool definitions available in execution mode."""
     return [
         find_files_tool(),
         search_code_tool(),
         read_tool(),
+        outline_tool(),
+        find_symbol_tool(),
+        security_scan_tool(),
         edit_tool(),
         write_tool(),
         bash_tool(),
@@ -177,7 +239,14 @@ def build_tools() -> list[dict[str, object]]:
 
 def read_only_tools() -> list[dict[str, object]]:
     """Return only read-only local tool definitions."""
-    return [find_files_tool(), search_code_tool(), read_tool()]
+    return [
+        find_files_tool(),
+        search_code_tool(),
+        read_tool(),
+        outline_tool(),
+        find_symbol_tool(),
+        security_scan_tool(),
+    ]
 
 
 def validate_call(name: str, arguments: dict[str, object] | str) -> dict[str, object]:
@@ -234,11 +303,57 @@ def find_files(pattern: str, root: Path) -> dict[str, object]:
     }
 
 
+def _search_with_ripgrep(query: str, root_resolved: Path) -> list[dict[str, object]] | None:
+    rg = shutil.which("rg")
+    if rg is None:
+        return None
+    cmd = [rg, "--fixed-strings", "--line-number", "--no-heading", "--color", "never"]
+    for ignored in sorted(IGNORED_DIRS):
+        cmd.extend(["--glob", f"!{ignored}/**"])
+    cmd.extend(["--", query, "."])
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=root_resolved,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode not in {0, 1}:
+        return None
+    matches: list[dict[str, object]] = []
+    for raw_line in proc.stdout.splitlines():
+        parts = raw_line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        rel, line_no, text = parts
+        try:
+            num = int(line_no)
+        except ValueError:
+            continue
+        matches.append({"path": rel.replace("\\", "/").removeprefix("./"), "line": num, "text": text})
+    return matches
+
+
 def search_code(query: str, root: Path) -> dict[str, object]:
-    """Search project text files for a non-empty literal string."""
+    """Search project text files using ripgrep when available, otherwise pure Python."""
     if not query:
         raise ValueError("Supply a non-empty literal query.")
     root_resolved = root.resolve()
+    rg_matches = _search_with_ripgrep(query, root_resolved)
+    if rg_matches is not None:
+        return {
+            "matches": rg_matches[:20],
+            "total_matches": len(rg_matches),
+            "truncated": len(rg_matches) > 20,
+            "engine": "ripgrep",
+        }
+
     matches: list[dict[str, object]] = []
     for p in project_files(root_resolved):
         try:
@@ -253,6 +368,7 @@ def search_code(query: str, root: Path) -> dict[str, object]:
         "matches": matches[:20],
         "total_matches": len(matches),
         "truncated": len(matches) > 20,
+        "engine": "python",
     }
 
 
@@ -368,8 +484,37 @@ def _output_text(value: bytes | str | None) -> str:
     return value or ""
 
 
-def run_bash(command: str, root: Path, timeout: int = TIMEOUT_SECONDS) -> dict[str, object]:
-    """Execute a shell command with a 10-second timeout, returning bounded stdout/stderr."""
+def run_bash(
+    command: str,
+    root: Path,
+    timeout: int = TIMEOUT_SECONDS,
+    sandbox_mode: str = "workspace-write",
+) -> dict[str, object]:
+    """Execute a shell command with policy checks and a bounded timeout."""
+    from pilab.core.safety import scan_command
+
+    if sandbox_mode == "read-only":
+        return {
+            "stdout": "",
+            "stderr": "Blocked by read-only sandbox policy.",
+            "exit_code": 126,
+            "timed_out": False,
+            "truncated": False,
+            "error": "Shell commands are disabled in read-only sandbox mode.",
+        }
+
+    check = scan_command(command, strict=(sandbox_mode == "strict"))
+    if check["decision"] == "block":
+        return {
+            "stdout": "",
+            "stderr": f"Blocked by safety policy: {check['findings']}",
+            "exit_code": 126,
+            "timed_out": False,
+            "truncated": False,
+            "error": "Command blocked by sandbox safety policy.",
+            "policy_findings": check["findings"],
+        }
+
     env = {k: v for k, v in os.environ.items() if k not in STRIPPED_ENV_KEYS}
     env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
     env["PYTHONIOENCODING"] = "utf-8"
@@ -425,6 +570,7 @@ def dispatch_tool_call(
     root: Path,
     mode: str = "execute",
     allowed_names: set[str] | None = None,
+    sandbox_mode: str = "workspace-write",
 ) -> tuple[dict[str, object], bool]:
     """Validate and execute one local tool call. Returns (result_dict, is_error)."""
     if isinstance(call, ToolCall):
@@ -454,13 +600,19 @@ def dispatch_tool_call(
     except Exception as exc:
         return {"error": f"Validation error for tool '{name}': {exc}"}, True
 
+    from pilab.core.safety import scan_path
+    from pilab.core.symbols import find_symbol, outline_file
+
     handlers = {
         "find_files": find_files,
         "search_code": search_code,
         "read": read_file,
+        "outline": outline_file,
+        "find_symbol": find_symbol,
+        "security_scan": scan_path,
         "edit": edit_file,
         "write": write_file,
-        "bash": run_bash,
+        "bash": lambda **kwargs: run_bash(sandbox_mode=sandbox_mode, **kwargs),
     }
     handler = handlers.get(name)
     if handler is None:

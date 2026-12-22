@@ -24,6 +24,9 @@ class AppConfig:
     output_reserve: int = 4000
     compact_at: int = 20000
     mcp_url: str | None = None
+    trace: Path | None = None
+    sandbox_mode: str = "workspace-write"
+    use_worktree: bool = False
 
 
 def create_agent(config: AppConfig) -> Agent:
@@ -49,4 +52,7 @@ def create_agent(config: AppConfig) -> Agent:
         output_reserve=config.output_reserve,
         compact_at=config.compact_at,
         mcp_url=config.mcp_url,
+        trace_path=config.trace,
+        sandbox_mode=config.sandbox_mode,
+        use_worktree=config.use_worktree,
     )

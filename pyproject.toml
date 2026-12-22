@@ -1,12 +1,18 @@
 [project]
 name = "pilab-starter"
-version = "0.1.0"
-description = "Starter for incrementally building a Python Pi agent"
+version = "0.2.0"
+description = "PiLab Coding Agent Harness with ripgrep, tree-sitter, git worktree, tracing, and safety checks"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
   "pilab-support==0.2.0",
   "fastmcp-slim[client]==4.1.6",
+]
+
+[project.optional-dependencies]
+ast = [
+  "tree-sitter>=0.23.0,<1",
+  "tree-sitter-python>=0.23.0,<1",
 ]
 
 [project.scripts]
@@ -18,6 +24,7 @@ pilab-support = { path = "wheels/pilab_support-0.2.0-py3-none-any.whl" }
 [dependency-groups]
 dev = [
   "ruff>=0.14.0,<1",
+  "pytest>=8.0.0,<10",
   "fastmcp[code-mode]==4.1.6",
 ]
 
@@ -31,7 +38,7 @@ packages = ["src/pilab"]
 [tool.hatch.build.targets.sdist]
 ignore-vcs = true
 include = [
-  "/src", "/docs", "/data", "/scripts", "/examples", "/wheels", "/.agents",
+  "/src", "/docs", "/data", "/scripts", "/examples", "/wheels", "/tools", "/tests", "/.agents",
   "/README.md", "/COURSEWORK.md", "/ANSWER.md", "/LICENSE", "/pyproject.toml", "/uv.lock",
   "/requirements.txt",
 ]

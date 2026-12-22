@@ -35,6 +35,10 @@ class SpawnSubagentArguments(BaseModel):
         default=None,
         description="Exact tool names the child may use. If omitted, the child gets no optional tools.",
     )
+    isolate: bool = Field(
+        default=False,
+        description="When true and git worktree support is enabled, run in an isolated git worktree.",
+    )
 
 
 class GetSubagentResultArguments(BaseModel):
@@ -174,6 +178,8 @@ class SubagentRecord:
     system_prompt: str
     max_turns: int = DEFAULT_CHILD_MAX_TURNS
     deadline_seconds: float = DEFAULT_CHILD_DEADLINE
+    worktree_id: str | None = None
+    worktree_path: Path | None = None
 
     messages: list[Message] = field(default_factory=list)
     status: str = "running"
@@ -200,6 +206,10 @@ class SubagentRecord:
         }
         if self.status == "waiting_for_parent" and self.pending_question is not None:
             payload["question"] = self.pending_question
+        if self.worktree_id is not None:
+            payload["worktree_id"] = self.worktree_id
+        if self.worktree_path is not None:
+            payload["worktree_path"] = str(self.worktree_path)
         return payload
 
 
@@ -216,6 +226,9 @@ class SubagentManager:
         execute_non_subagent_tool: Callable[[ToolCall, str, set[str]], tuple[dict[str, object], bool]],
         child_max_turns: int = DEFAULT_CHILD_MAX_TURNS,
         child_deadline: float = DEFAULT_CHILD_DEADLINE,
+        trace: Any = None,
+        worktree_manager: Any = None,
+        default_isolate: bool = False,
     ) -> None:
         self.backend = backend
         self.workspace = workspace
@@ -224,6 +237,9 @@ class SubagentManager:
         self.execute_non_subagent_tool = execute_non_subagent_tool
         self.child_max_turns = child_max_turns
         self.child_deadline = child_deadline
+        self.trace = trace
+        self.worktree_manager = worktree_manager
+        self.default_isolate = default_isolate
 
         self._lock = Lock()
         self._counter = 0
@@ -250,7 +266,11 @@ class SubagentManager:
             return {"error": f"Validation error for tool '{call.name}': {exc}"}, True
 
         if call.name == "spawn_subagent":
-            return self.spawn_subagent(task=args["task"], tools=args.get("tools"))
+            return self.spawn_subagent(
+                task=args["task"],
+                tools=args.get("tools"),
+                isolate=bool(args.get("isolate", False)),
+            )
         if call.name == "get_subagent_result":
             return self.get_subagent_result(agent_id=args["agent_id"], wait=args.get("wait", False))
         if call.name == "steer_subagent":
@@ -267,6 +287,7 @@ class SubagentManager:
         self,
         task: str,
         tools: list[str] | None = None,
+        isolate: bool = False,
     ) -> tuple[dict[str, object], bool]:
         with self._lock:
             if self._closed:
@@ -305,8 +326,17 @@ class SubagentManager:
             self._counter += 1
             agent_id = f"subagent-{self._counter}"
 
+        wt_id: str | None = None
+        wt_path: Path | None = None
+        if (isolate or self.default_isolate) and self.worktree_manager is not None:
+            handle = self.worktree_manager.create(agent_id)
+            if handle.isolated:
+                wt_id = handle.worktree_id
+                wt_path = handle.path
+
+        effective_ws = wt_path if wt_path is not None else self.workspace
         system_prompt = (
-            f"You are focused subagent '{agent_id}' working in workspace {self.workspace}.\n"
+            f"You are focused subagent '{agent_id}' working in workspace {effective_ws}.\n"
             f"Allowed tools: {sorted(selected_names)} plus ask_parent.\n"
             "Use only your assigned tools and cite concrete observed facts, file paths, or values.\n"
             "Do not invent file contents or command output.\n"
@@ -324,14 +354,23 @@ class SubagentManager:
             system_prompt=system_prompt,
             max_turns=self.child_max_turns,
             deadline_seconds=self.child_deadline,
+            worktree_id=wt_id,
+            worktree_path=wt_path,
             messages=[UserMessage(content=task)],
         )
 
         with self._lock:
             self._children[agent_id] = record
 
+        if self.trace is not None:
+            self.trace.emit("worker_start", task_id=agent_id, tools=sorted(selected_names), worktree=wt_id)
+
         self._launch_worker(record)
-        return {"agent_id": agent_id, "status": "running"}, False
+        payload: dict[str, object] = {"agent_id": agent_id, "status": "running"}
+        if wt_id is not None and wt_path is not None:
+            payload["worktree_id"] = wt_id
+            payload["worktree_path"] = str(wt_path)
+        return payload, False
 
     def _launch_worker(self, record: SubagentRecord) -> None:
         with record.lock:
@@ -352,6 +391,10 @@ class SubagentManager:
         record.thread = thread
         thread.start()
 
+    def _emit_worker_end(self, record: SubagentRecord) -> None:
+        if self.trace is not None:
+            self.trace.emit("worker_end", task_id=record.agent_id, status=record.status, error=record.error)
+
     def _run_child_loop(self, record: SubagentRecord) -> None:
         turns = 0
         last_content = ""
@@ -363,12 +406,14 @@ class SubagentManager:
                         record.status = "cancelled"
                         record.summary = last_content
                         record.error = "Cancelled by parent."
+                        self._emit_worker_end(record)
                         record.cond.notify_all()
                         return
                     if time.monotonic() >= record.deadline:
                         record.status = "timed_out"
                         record.summary = last_content
                         record.error = f"Subagent exceeded {record.deadline_seconds:.0f}s deadline."
+                        self._emit_worker_end(record)
                         record.cond.notify_all()
                         return
                     if record.steering_queue:
@@ -380,11 +425,21 @@ class SubagentManager:
                     msgs_snapshot = list(record.messages)
 
                 turns += 1
+                call_num = self.trace.next_call_number() if self.trace is not None else turns
+                if self.trace is not None:
+                    self.trace.emit("model_start", task_id=record.agent_id, call_number=call_num)
                 assistant = self.backend.complete(
                     msgs_snapshot,
                     record.tool_definitions,
                     record.system_prompt,
                 )
+                if self.trace is not None:
+                    self.trace.emit(
+                        "model_end",
+                        task_id=record.agent_id,
+                        call_number=call_num,
+                        total_tokens=None,
+                    )
 
                 with record.lock:
                     record.messages.append(assistant)
@@ -394,6 +449,7 @@ class SubagentManager:
                         record.status = "cancelled"
                         record.summary = last_content
                         record.error = "Cancelled by parent."
+                        self._emit_worker_end(record)
                         record.cond.notify_all()
                         return
                     if time.monotonic() >= record.deadline:
@@ -401,6 +457,7 @@ class SubagentManager:
                         record.status = "timed_out"
                         record.summary = last_content
                         record.error = f"Subagent exceeded {record.deadline_seconds:.0f}s deadline."
+                        self._emit_worker_end(record)
                         record.cond.notify_all()
                         return
 
@@ -414,6 +471,7 @@ class SubagentManager:
                             record.status = "completed"
                             record.summary = text
                         record.error = None
+                        self._emit_worker_end(record)
                         record.cond.notify_all()
                     return
 
@@ -424,6 +482,7 @@ class SubagentManager:
                             record.status = "cancelled"
                             record.summary = last_content
                             record.error = "Cancelled by parent."
+                            self._emit_worker_end(record)
                             record.cond.notify_all()
                             return
                         if time.monotonic() >= record.deadline:
@@ -431,9 +490,17 @@ class SubagentManager:
                             record.status = "timed_out"
                             record.summary = last_content
                             record.error = f"Subagent exceeded {record.deadline_seconds:.0f}s deadline."
+                            self._emit_worker_end(record)
                             record.cond.notify_all()
                             return
 
+                    if self.trace is not None:
+                        self.trace.emit(
+                            "tool_call",
+                            task_id=record.agent_id,
+                            name=call.name,
+                            arguments=call.arguments,
+                        )
                     if call.name == "ask_parent":
                         result_data, is_error = self._handle_ask_parent(record, call)
                     elif call.name in record.allowed_tool_names:
@@ -447,6 +514,14 @@ class SubagentManager:
                             "error": f"Tool '{call.name}' is not permitted for subagent '{record.agent_id}'."
                         }
                         is_error = True
+                    if self.trace is not None:
+                        self.trace.emit(
+                            "tool_result",
+                            task_id=record.agent_id,
+                            name=call.name,
+                            is_error=is_error,
+                            output=json.dumps(result_data, ensure_ascii=False)[:300],
+                        )
 
                     tool_msg = ToolMessage(
                         tool_call_id=call.id,
@@ -462,6 +537,7 @@ class SubagentManager:
                 record.status = "failed"
                 record.summary = last_content
                 record.error = f"Exceeded subagent turn limit of {record.max_turns}."
+                self._emit_worker_end(record)
                 record.cond.notify_all()
 
         except Exception as exc:
@@ -470,6 +546,7 @@ class SubagentManager:
                 record.status = "failed"
                 record.summary = last_content
                 record.error = f"{type(exc).__name__}: {exc}"
+                self._emit_worker_end(record)
                 record.cond.notify_all()
 
     @staticmethod
